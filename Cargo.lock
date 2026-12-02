@@ -2618,7 +2618,7 @@ dependencies = [
 
 [[package]]
 name = "glass-gst"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "gstreamer",
  "gstreamer-app",
@@ -2627,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "glass-host"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "glass-proto"
-version = "0.16.0"
+version = "0.16.1"
 
 [[package]]
 name = "glib"

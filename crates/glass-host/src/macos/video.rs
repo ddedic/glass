@@ -530,6 +530,9 @@ impl VideoSource for Video {
     fn resume(&self) {
         Video::resume(self)
     }
+    fn suspends(&self) -> bool {
+        true
+    }
     fn displays(&self) -> Result<Vec<DisplayInfo>> {
         Video::displays(self)
     }

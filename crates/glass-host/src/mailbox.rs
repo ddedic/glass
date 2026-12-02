@@ -56,6 +56,12 @@ impl<M> Mailbox<M> {
         }
     }
 
+    /// Lets go of the waiting frame and the spare buffer (capture has paused).
+    pub fn clear(&self) {
+        let mut state = self.state.lock().unwrap();
+        (state.frame, state.spare) = (None, None);
+    }
+
     /// Gives a frame's buffer back for the next capture.
     pub fn recycle(&self, data: Vec<u8>) {
         self.state.lock().unwrap().spare = Some(data);
@@ -100,6 +106,16 @@ mod tests {
         assert!(matches!(mailbox.recv_timeout(Duration::from_millis(5)), Err(RecvTimeoutError::Timeout)));
         drop(tx);
         assert!(matches!(mailbox.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected)));
+    }
+
+    #[test]
+    fn a_cleared_mailbox_holds_no_memory() {
+        let mailbox = Mailbox::default();
+        mailbox.recycle(Vec::with_capacity(4096));
+        mailbox.put(frame(1), 0);
+        mailbox.clear();
+        assert!(matches!(mailbox.recv_timeout(Duration::ZERO), Err(RecvTimeoutError::Timeout)));
+        assert_eq!(mailbox.buffer().capacity(), 0);
     }
 
     #[test]

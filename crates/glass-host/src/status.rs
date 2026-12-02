@@ -29,6 +29,9 @@ pub struct Status {
     /// up after a `glass support` that's gone. Older hosts don't, so support runs its own.
     #[serde(default)]
     pub support_links: bool,
+    /// Able to capture, but stopped: nobody is viewing or recording (`crate::media::hold_capture`).
+    #[serde(default)]
+    pub idle: bool,
 }
 
 pub fn path() -> PathBuf {
@@ -106,6 +109,21 @@ pub fn set_capturing(capturing: bool) {
     }
 }
 
+pub fn set_idle(idle: bool) {
+    if let Some(s) = CURRENT.lock().unwrap().as_mut() {
+        s.idle = idle;
+    }
+}
+
+/// The `capturing` line of `glass status`.
+pub fn capture_line(s: &Status) -> &'static str {
+    match (s.capturing, s.idle) {
+        (false, _) => "no",
+        (true, true) => "no (nobody is viewing; starts when someone connects)",
+        (true, false) => "yes",
+    }
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -119,6 +137,14 @@ mod tests {
 
     fn up() -> Status {
         Status { remote: "ready".into(), capturing: true, screen_recording: true, accessibility: true, ..Default::default() }
+    }
+
+    #[test]
+    fn status_says_when_capture_is_stopped_for_want_of_a_viewer() {
+        assert_eq!(capture_line(&up()), "yes");
+        assert!(capture_line(&Status { idle: true, ..up() }).starts_with("no (nobody is viewing"));
+        assert_eq!(capture_line(&Status { capturing: false, idle: true, ..up() }), "no");
+        assert!(Status { idle: true, ..up() }.remote_problems().is_empty(), "still reachable");
     }
 
     #[test]

@@ -100,6 +100,21 @@ static THUMBS_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 const THUMB_EVERY: Duration = Duration::from_millis(300);
 const PICTURE_MAX: [u32; 2] = [1600, 1600];
 
+/// Nobody needs pictures: no display is duplicated, and the encode loops hold no frames
+/// or encoders. Only in the host: the secure-desktop helper has its own pause.
+static IDLE: AtomicBool = AtomicBool::new(false);
+
+/// This process's capture has nobody to capture for.
+fn paused() -> bool {
+    IDLE.load(Ordering::Relaxed) || super::secure::capture_paused()
+}
+
+/// Whether the displays should be duplicated: someone holds the capture, or a picture or a
+/// display's changes were asked for lately.
+fn capture_wanted(held: bool, pictures: bool, watched: bool) -> bool {
+    held || pictures || watched
+}
+
 /// Lossless refreshes wanted (sharp text): keep a BGRA copy of each new picture.
 static FULL_COLOUR: AtomicBool = AtomicBool::new(false);
 
@@ -562,9 +577,9 @@ impl Duplicator {
 fn capture_loop(id: usize, device: String, monitor: Arc<Monitor>, tx: FrameSender<Captured>) {
     let mut failing_since: Option<Instant> = None;
     loop {
-        // In the secure-desktop helper, nothing's captured while nobody's being sent it.
-        while super::secure::capture_paused() {
-            std::thread::sleep(Duration::from_millis(100));
+        // Nothing's captured while nobody's being sent it (in the secure-desktop helper too).
+        while paused() {
+            std::thread::sleep(Duration::from_millis(25));
         }
         // In the secure-desktop helper, follow the input desktop so duplication can see the
         // lock screen / UAC desktop. A no-op in the ordinary per-user host.
@@ -592,7 +607,7 @@ fn capture_loop(id: usize, device: String, monitor: Arc<Monitor>, tx: FrameSende
         };
         loop {
             // A new duplication next time starts with the whole picture.
-            if super::secure::capture_paused() {
+            if paused() {
                 break;
             }
             if let Err(e) = dup.next(&tx, monitor.window.load(Ordering::Relaxed)) {
@@ -610,6 +625,10 @@ pub struct Video {
     shown: Mutex<Vec<u32>>,
     /// The monitors as of the last look (`monitor_signature`), to notice changes.
     seen: Mutex<Vec<(String, [i32; 4])>>,
+    /// A viewer or a recording needs pictures (`crate::media::hold_capture`).
+    held: AtomicBool,
+    /// The host's, which stops capturing when nobody needs pictures; the helper's doesn't.
+    suspends: bool,
 }
 
 impl Video {
@@ -619,7 +638,7 @@ impl Video {
         audio: AudioPackets,
     ) -> Self {
         super::audio::start(audio);
-        Self::build(config, frames)
+        Self { suspends: true, ..Self::build(config, frames) }
     }
 
     /// Capture and encode only, no audio: the secure-desktop helper (system audio stays in
@@ -636,6 +655,29 @@ impl Video {
             monitors: Mutex::new(None),
             shown: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
+            held: AtomicBool::new(false),
+            suspends: false,
+        }
+    }
+
+    /// Stops duplicating when nobody needs pictures, and starts again when someone does.
+    /// Called whenever that may have changed, and once a second (`heal`).
+    fn sync_idle(&self) {
+        if !self.suspends {
+            return;
+        }
+        let watched = match self.monitors.lock().unwrap().as_ref() {
+            Some(m) => (0..m.len()).any(|id| crate::damage::wanted(id as u32)),
+            None => return,
+        };
+        let pictures = THUMBS_UNTIL.lock().unwrap().is_some_and(|t| t > Instant::now());
+        let idle = !capture_wanted(self.held.load(Ordering::SeqCst), pictures, watched);
+        if IDLE.swap(idle, Ordering::SeqCst) != idle {
+            if idle {
+                info!("capture stopped: nobody is viewing or recording");
+            } else {
+                info!("capture started again");
+            }
         }
     }
 
@@ -975,6 +1017,17 @@ fn encode_loop(
             unsent = false;
             continue;
         }
+        // Nobody needs pictures: nothing is kept. The first frame after it makes a new encoder
+        // (and so a keyframe); a picture from before is never sent as if it were now.
+        if IDLE.load(Ordering::Relaxed) {
+            if last.is_some() || encoder.is_some() || has_fresh {
+                (last, encoder, unsent) = (None, None, false);
+                rx.clear();
+                *monitor.latest.lock().unwrap() = None;
+                *monitor.thumb.lock().unwrap() = None;
+            }
+            continue;
+        }
         unsent |= has_fresh;
         // Previews cover every monitor, shown or not (as a whole). The first one comes from
         // the last frame: a still screen sends no new ones, and screenshots would never work.
@@ -1250,6 +1303,18 @@ impl VideoSource for Video {
     fn heal(&self) {
         self.follow_displays();
         self.follow_window();
+        self.sync_idle();
+    }
+    fn suspend(&self) {
+        self.held.store(false, Ordering::SeqCst);
+        self.sync_idle();
+    }
+    fn resume(&self) {
+        self.held.store(true, Ordering::SeqCst);
+        self.sync_idle();
+    }
+    fn suspends(&self) -> bool {
+        self.suspends
     }
     fn supports_windows(&self) -> bool {
         true
@@ -1268,13 +1333,16 @@ impl VideoSource for Video {
             }
         }
     }
-    /// Every display is duplicated all the time, and Duplication says what changed.
+    /// Every display is duplicated while anyone looks (`crate::damage::wanted`, set before
+    /// this is called), and Duplication says what changed.
     fn track_damage(&self, id: u32) -> bool {
+        self.sync_idle();
         let monitors = self.monitors.lock().unwrap();
         monitors.as_ref().and_then(|m| m.get(id as usize)).is_some_and(|m| m.present.load(Ordering::Relaxed))
     }
     fn picture(&self, id: u32, max: [u32; 2]) -> Option<crate::lossless::RawFrame> {
         *THUMBS_UNTIL.lock().unwrap() = Some(Instant::now() + Duration::from_secs(10));
+        self.sync_idle();
         let frame = {
             let monitors = self.monitors.lock().unwrap();
             let m = monitors.as_ref()?.get(id as usize).filter(|m| m.present.load(Ordering::Relaxed))?;
@@ -1342,6 +1410,14 @@ fn covered(rects: &[RECT], (w, h): (usize, usize)) -> f64 {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_stops_when_nobody_needs_pictures() {
+        assert!(!capture_wanted(false, false, false));
+        assert!(capture_wanted(true, false, false), "a viewer or a recording");
+        assert!(capture_wanted(false, true, false), "a screenshot or previews");
+        assert!(capture_wanted(false, false, true), "an agent waiting on the screen");
+    }
+
     #[test]
     fn only_what_changed_is_copied_back() {
         let r = |left, top, right, bottom| RECT { left, top, right, bottom };

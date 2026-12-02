@@ -2,9 +2,20 @@
 
 What changed in each release of Glass. `glass update` (or the Glass app) installs the newest; every build is on [GitHub Releases](https://github.com/Ntarasiuk/glass/releases).
 
-## Unreleased
+## 0.16.1
 
-- **Netflix and Prime Video play on a Mac running Glass.** The Mac's screen was captured all the time, viewed or not, and DRM video goes black while anything captures the screen. Now it's captured only while someone is viewing or recording, and for 10 seconds after (so a reload reconnects at once); a new viewer's first picture takes about half a second longer.
+December 1, 2026
+
+- **Netflix and Prime Video play on a Mac running Glass.** The Mac's screen was captured all the time, viewed or not, and DRM video goes black while anything captures the screen. Now it's captured only while someone is viewing or recording, and for 10 seconds after (so a reload reconnects at once); a new viewer's first picture takes about half a second longer. The screen-recording indicator in the menu bar goes out with it, and `glass status` says when capture is stopped for want of a viewer.
+- **Linux stops sharing when nobody is watching.** The screens were captured from when Glass started, viewed or not: the desktop showed a share in progress all day, every frame of every monitor was copied, and each monitor's frames and encoder stayed in memory (around 100 MB for a 4K screen). Capture now pauses 10 seconds after the last viewer or recording, and the host lets go of that memory; the share you approved stays, so a viewer connecting doesn't bring the share dialog back. Agents' screenshots resume it for as long as they look.
+- **Windows stops capturing when nobody is watching** too: no display is duplicated, and each display's frames and encoder are let go, until a viewer, a recording or an agent needs pictures.
+- **Capitals and `?` from an iPad's on-screen keyboard.** It says a key was shifted without ever pressing Shift, so `?` arrived as `/`, `!` as `1` and `A` as `a`. The viewer now presses Shift for such a key and lets it go with it.
+- **A 4K Mac display streams at 4K.** A Retina display in a scaled mode (a 4K monitor at "looks like 1920 × 1080") was captured at its size in points, half the pixels each way; so were windows and HiDPI virtual displays. They're now captured at the display's pixel size.
+- **The Mac microphone driver loads.** The release packaged `GlassMicrophone.driver` readable only by its owner, so coreaudiod never loaded it and the viewer's microphone didn't appear on the Mac. New installs get the right permissions, and updating fixes a driver already installed.
+- **`glass acl add` takes Tailscale logins without a dot**, like `alice@github`. A bare `@domain` still needs one, so `@github` can't mean every GitHub user.
+- **HTTPS with Tailscale from the Mac App Store.** Its sandboxed CLI wrote the certificate into its own container, where Glass never found it. Glass now takes the certificate from the command's output and writes the files itself.
+- **The Update button works on Windows.** It could say an update had started while nothing was installed: the PowerShell step it launched exited without running. `glass update` in a terminal was unaffected.
+- **Open in the browser opens where Glass answers.** The Glass app's browser buttons could open the port-less link, which is another app's when something else has port 443, and put `https://` in front of a whole URL for a computer found on the network.
 
 ## 0.16.0
 

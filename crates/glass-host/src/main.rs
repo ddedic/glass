@@ -1361,7 +1361,7 @@ fn print_status() -> Result<()> {
     match status::read().filter(|s| s.is_fresh()) {
         Some(s) => {
             println!("Glass {} running (pid {})", s.version, s.pid);
-            println!("  capturing:        {}", yes_no(s.capturing));
+            println!("  capturing:        {}", status::capture_line(&s));
             println!("  screen recording: {}", yes_no(s.screen_recording));
             println!("  accessibility:    {}", yes_no(s.accessibility));
             let remote = match s.remote.as_str() {
@@ -1625,6 +1625,7 @@ async fn run_host(args: Args) -> Result<()> {
         )
     };
     status::set_capturing(true);
+    status::set_idle(video.suspends());
     // The sign-in host neither updates itself nor takes CLI commands (the user's host,
     // started at sign-in, does).
     if !signin::active() {

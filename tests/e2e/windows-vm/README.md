@@ -45,6 +45,13 @@ It needs the secure-desktop service, automatic sign-in off (Winlogon `AutoAdminL
 and `GLASS_WT_HOST` set machine-wide to the VM's address, since Windows starts the hosts.
 It types the password from `~/VMs/win11/credentials.txt` (`password: …`).
 
+## Another keyboard layout (`layout.vm.mjs`)
+
+Switches the computer to a Croatian keyboard (Shift+2 is `"`, Y and Z swap) and checks a
+Mac viewer's characters arrive as typed: in Notepad, and as a lock-screen password with
+`@` and `"`. It sets that password for the run, then puts back the one in
+`~/VMs/win11/credentials.txt` and the US keyboard. Needs the secure-desktop service.
+
 ## Notes
 
 - Commands that need the desktop (the clipboard, windows, notifications) run there through

@@ -52,6 +52,26 @@ struct Monitor {
     generation: std::sync::atomic::AtomicU64,
     /// A small picture for display previews, refreshed while viewers want them.
     thumb: Mutex<Option<(std::time::Instant, Arc<crate::lossless::RawFrame>)>>,
+    /// A frame of it has come (its real size is known): capture may pause.
+    seen: AtomicBool,
+}
+
+/// The shared screens are being delivered. Off while nobody needs pictures: the streams are
+/// paused (the compositor stops rendering for them), and the encode loops let go of their
+/// frames and encoders, which is most of what the host holds per screen.
+static ACTIVE: AtomicBool = AtomicBool::new(true);
+/// A new share runs this long, or until each screen has sent a frame, before it may pause.
+const FIRST_FRAMES: Duration = Duration::from_secs(5);
+
+/// Whether the streams should deliver: someone holds the capture, or a picture or a
+/// screen's changes were asked for lately.
+fn capture_wanted(held: bool, pictures: bool, watched: bool) -> bool {
+    held || pictures || watched
+}
+
+/// Whether a share that isn't wanted may pause yet.
+fn may_pause(seen_all: bool, running_for: Duration) -> bool {
+    seen_all || running_for >= FIRST_FRAMES
 }
 
 /// Pictures (display previews, agents' screenshots) are wanted until then; each request
@@ -145,6 +165,11 @@ pub struct Video {
     starting: Mutex<()>,
     /// A share that ended, and how it's going getting a new one.
     ended: Arc<Mutex<Option<Rejoin>>>,
+    /// A viewer or a recording needs pictures (`crate::media::hold_capture`).
+    held: AtomicBool,
+    /// Pauses and resumes the running share's streams (on its PipeWire thread), and when
+    /// that share started.
+    control: Arc<Mutex<Option<(pw::channel::Sender<bool>, std::time::Instant)>>>,
 }
 
 /// After a share ends (PipeWire restarted, the compositor closed it, the person at the computer
@@ -192,6 +217,35 @@ impl Video {
             layout: Mutex::new(None),
             starting: Mutex::new(()),
             ended: Arc::new(Mutex::new(None)),
+            held: AtomicBool::new(false),
+            control: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Pauses the share's streams when nobody needs pictures, and resumes them when someone
+    /// does. Called whenever that may have changed, and once a second (`heal`).
+    fn sync_active(&self) {
+        let (watched, seen_all) = match self.monitors.lock().unwrap().as_ref() {
+            Some(m) => (
+                (0..m.len()).any(|id| crate::damage::wanted(id as u32)),
+                m.iter().all(|m| m.seen.load(Ordering::Relaxed)),
+            ),
+            None => return,
+        };
+        let pictures = THUMBS_UNTIL.lock().unwrap().is_some_and(|t| t > std::time::Instant::now());
+        let want = capture_wanted(self.held.load(Ordering::SeqCst), pictures, watched);
+        let control = self.control.lock().unwrap();
+        let Some((tx, started)) = control.as_ref() else { return };
+        if !want && !may_pause(seen_all, started.elapsed()) {
+            return;
+        }
+        if ACTIVE.swap(want, Ordering::SeqCst) != want {
+            let _ = tx.send(want);
+            if want {
+                info!("capture resumed");
+            } else {
+                info!("capture paused: nobody is viewing or recording");
+            }
         }
     }
 
@@ -324,6 +378,7 @@ impl Video {
                 slot: AtomicI32::new(-1),
                 latest: Mutex::new(None),
                 thumb: Mutex::new(None),
+                seen: AtomicBool::new(false),
                 generation: std::sync::atomic::AtomicU64::new(0),
                 keyframe: AtomicBool::new(true),
                 bitrate: std::sync::atomic::AtomicU32::new(self.config.bitrate as u32),
@@ -345,14 +400,19 @@ impl Video {
         *RECTS.lock().unwrap() = rects;
 
         let (fd, session) = (cast.fd, cast.session);
-        let (all, ended) = (self.monitors.clone(), self.ended.clone());
+        let (all, ended, control) = (self.monitors.clone(), self.ended.clone(), self.control.clone());
+        // A share starts delivering: each screen's first frame says its real size.
+        let (pause, paused) = pw::channel::channel();
+        ACTIVE.store(true, Ordering::SeqCst);
+        *self.control.lock().unwrap() = Some((pause, std::time::Instant::now()));
         std::thread::Builder::new()
             .name("glass-pipewire".into())
             .spawn(move || {
-                match run_pipewire(fd, captures) {
+                match run_pipewire(fd, captures, paused) {
                     Ok(()) => warn!("the screen share ended"),
                     Err(e) => warn!("pipewire capture stopped: {e:#}"),
                 }
+                *control.lock().unwrap() = None;
                 // Its encoders have ended with it (their mailboxes closed). What's left is to
                 // say so, rather than go on looking like a frozen screen.
                 drop(session);
@@ -430,6 +490,20 @@ fn encode_loop(
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        if fresh.is_some() {
+            monitor.seen.store(true, Ordering::Relaxed);
+        }
+        // Paused: nothing is kept. The first frame after it makes a new encoder (and so a
+        // keyframe); a picture from before the pause is never sent as if it were now.
+        if !ACTIVE.load(Ordering::SeqCst) {
+            if last.is_some() || encoder.is_some() || fresh.is_some() {
+                (last, encoder, unsent) = (None, None, false);
+                rx.clear();
+                *monitor.latest.lock().unwrap() = None;
+                *monitor.thumb.lock().unwrap() = None;
+            }
+            continue;
+        }
         let has_fresh = fresh.is_some();
         if let Some(f) = fresh
             && let Some((old, _)) = last.replace(f)
@@ -710,6 +784,7 @@ struct StreamState {
 fn run_pipewire(
     fd: std::os::fd::OwnedFd,
     captures: Vec<(u32, Arc<Monitor>, FrameSender)>,
+    paused: pw::channel::Receiver<bool>,
 ) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
@@ -759,8 +834,8 @@ fn run_pipewire(
 
     let mut keep = Vec::new();
     for (i, (node, _monitor, tx)) in captures.into_iter().enumerate() {
-        let stream = pw::stream::StreamBox::new(
-            &core,
+        let stream = pw::stream::StreamRc::new(
+            core.clone(),
             "glass-screen",
             pw::properties::properties! {
                 *pw::keys::MEDIA_TYPE => "Video",
@@ -900,6 +975,16 @@ fn run_pipewire(
         // its hook is on, which removing the hook afterwards would write to.
         keep.push((listener, stream, values));
     }
+    // Paused, a stream's node idles and the compositor stops rendering for it; the session
+    // (and the person's approval of it) stays.
+    let streams: Vec<pw::stream::StreamWeak> = keep.iter().map(|(_, s, _)| s.downgrade()).collect();
+    let _paused = paused.attach(mainloop.loop_(), move |active: bool| {
+        for stream in streams.iter().filter_map(pw::stream::StreamWeak::upgrade) {
+            if let Err(e) = stream.set_active(active) {
+                warn!("pipewire: {} capture: {e}", if active { "resuming" } else { "pausing" });
+            }
+        }
+    });
     mainloop.run();
     Ok(())
 }
@@ -1020,12 +1105,16 @@ impl VideoSource for Video {
             }
         }
     }
-    /// Every shared monitor is captured all the time; frames say (or show) what changed.
+    /// Every shared monitor is captured while anyone looks (`crate::damage::wanted`, set
+    /// before this is called); frames say (or show) what changed.
     fn track_damage(&self, id: u32) -> bool {
-        self.monitors.lock().unwrap().as_ref().is_some_and(|m| (id as usize) < m.len())
+        let tracked = self.monitors.lock().unwrap().as_ref().is_some_and(|m| (id as usize) < m.len());
+        self.sync_active();
+        tracked
     }
     fn picture(&self, id: u32, max: [u32; 2]) -> Option<crate::lossless::RawFrame> {
         *THUMBS_UNTIL.lock().unwrap() = Some(std::time::Instant::now() + Duration::from_secs(10));
+        self.sync_active();
         let frame = {
             let monitors = self.monitors.lock().unwrap();
             let m = monitors.as_ref()?.get(id as usize)?;
@@ -1057,6 +1146,18 @@ impl VideoSource for Video {
     }
     fn heal(&self) {
         self.rejoin();
+        self.sync_active();
+    }
+    fn suspend(&self) {
+        self.held.store(false, Ordering::SeqCst);
+        self.sync_active();
+    }
+    fn resume(&self) {
+        self.held.store(true, Ordering::SeqCst);
+        self.sync_active();
+    }
+    fn suspends(&self) -> bool {
+        true
     }
 }
 
@@ -1064,6 +1165,18 @@ impl VideoSource for Video {
 mod tests {
     use super::*;
     use pw::stream::StreamState::{Connecting, Error, Paused, Streaming, Unconnected};
+
+    #[test]
+    fn capture_pauses_when_nobody_needs_pictures() {
+        assert!(!capture_wanted(false, false, false));
+        assert!(capture_wanted(true, false, false), "a viewer or a recording");
+        assert!(capture_wanted(false, true, false), "a screenshot or previews");
+        assert!(capture_wanted(false, false, true), "an agent waiting on the screen");
+        // A new share isn't paused before each screen has said its size, unless one never does.
+        assert!(!may_pause(false, Duration::from_secs(1)));
+        assert!(may_pause(true, Duration::ZERO));
+        assert!(may_pause(false, FIRST_FRAMES));
+    }
 
     #[test]
     fn a_share_ends_when_its_stream_can_no_longer_deliver() {

@@ -166,6 +166,10 @@ pub trait VideoSource: Send + Sync {
     fn suspend(&self) {}
     /// Someone needs pictures again: capture the layout last asked for. May block.
     fn resume(&self) {}
+    /// Does `suspend` really stop capture? (Then nothing captures until a first hold.)
+    fn suspends(&self) -> bool {
+        false
+    }
 }
 
 /// Viewers and recordings that need the screen captured right now.
@@ -209,8 +213,10 @@ fn settle(video: Arc<dyn VideoSource>) {
     reconfigure(move || {
         if DEMAND.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             video.resume();
+            crate::status::set_idle(false);
         } else {
             video.suspend();
+            crate::status::set_idle(video.suspends());
         }
     });
 }
